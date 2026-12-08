@@ -1,0 +1,335 @@
+/*
+  SmartHome - Arduino UNO R4 WiFi
+  기능: BLE 앱 제어 / 조도 기반 태양광 추적 / 온도 표시 / 선풍기 소프트 스타트
+        에어컨·전등 출력 / MPU6050 지진 감지 시 가스밸브 차단 / 시리얼 점검
+
+  [배선] A0=좌하, A1=우하, A2=좌상, A3=우상 LDR
+         D9=좌우 서보, D10=상하 서보, D7=가스밸브 서보
+         D2=DS18B20 (4.7kΩ 풀업), D5/D6=L9110, D8=에어컨, D3=전등
+         SDA/SCL=LCD(0x27)·MPU6050(0x68) 공유
+  ※ 기존 문서에는 전등 D4라고 쓰였으나 실제 원본 소스는 D3이므로 D3 유지.
+  ※ LCD는 PCF8574 일반 배선(원본 LCD_MAP=0)을 사용.
+
+  [BLE] 이름 SmartHome
+        서비스 19B10000-E8F2-537E-4F6C-D104768A1214
+        특성   19B10001-E8F2-537E-4F6C-D104768A1214
+  앱→보드: WriteBytes 1개 (비트 0=전등, 1=에어컨, 2=선풍기, 3=밸브 열기)
+           예: 9=밸브+전등. 쓰기마다 네 장치 상태를 모두 갱신.
+  보드→앱: 3바이트 빅엔디안 상태값 Notify/Read (기존 3바이트 유지)
+           현재온도는 온도(°C)*10을 반올림한 int로 전송 (예: 23.5°C → 235)
+           T10 = 제한(int(round(현재온도*10)), -300, 700)
+           V = 지진 + 태양광*2 + (T10+300)*202 + (설정온도+30)*202202
+           앱에서 정수 V 복원 후 (나눗셈은 정수 몫):
+           지진       = V mod 2
+           태양광     = (V ÷ 2) mod 101
+           현재온도10 = (V ÷ 202) mod 1001 - 300
+           현재온도   = 현재온도10 ÷ 10.0  (여기만 실수 나눗셈)
+           설정온도   = (V ÷ 202202) - 30
+           ※ 현재온도 -30.0~70.0°C, 설정온도 16~35°C에서 24비트에 들어감.
+           ※ 기존 앱의 상태값 디코딩 공식도 반드시 위 공식으로 변경.
+
+  [시리얼 9600] 1/0=선풍기, a/x=에어컨, o/c=밸브, l/k=전등,
+                  +/-=설정온도 변경, m=선풍기 3초 점검
+  필요 라이브러리: ArduinoBLE, Servo, OneWire, DallasTemperature,
+                   MPU6050 (Electronic Cats / i2cdevlib)
+*/
+#include <Wire.h>
+#include <Servo.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <MPU6050.h>
+#include <ArduinoBLE.h>
+
+// 원본에서 실제 사용하던 수치만 남김.
+const byte LDR[] = {A1, A0, A2, A3};  // 좌상, 우상, 좌하, 우하
+const int FAN_PWM = 60;               // 최대 255, 원본에서는 60
+const int TEMP_MIN = -30, TEMP_MAX = 70;
+const unsigned long VALVE_PAUSE = 1200; // 밸브 동작 중 트래커·진동 감지 잠시 중단
+const char SERVICE_UUID[] = "19B10000-E8F2-537E-4F6C-D104768A1214";
+const char CHAR_UUID[] = "19B10001-E8F2-537E-4F6C-D104768A1214";
+
+BLEService service(SERVICE_UUID);
+BLECharacteristic characteristic(CHAR_UUID,
+  BLERead | BLEWrite | BLEWriteWithoutResponse | BLENotify, 20, false);
+Servo servoH, servoV, valveServo;
+OneWire oneWire(2);
+DallasTemperature thermometer(&oneWire);
+MPU6050 mpu;
+
+bool bleReady = false, fanOn = false, acOn = false, lightOn = false;
+bool valveOpen = false, quake = false, tempOK = false, valveAttached = false;
+bool motorTestOn = false, haveAcceleration = false;
+int angleH = 90, angleV = 90, setTemp = 26, solar = 0;
+float temperature = 0, fanLevel = 0;
+int16_t previousAccel[3] = {0, 0, 0};
+int hits = 0, spikes = 0;
+unsigned long valveMoved = 0, firstHit = 0, lastHit = 0;
+unsigned long lastQuake = 0, lastTrack = 0, lastFan = 0, lastRead = 0;
+unsigned long testStarted = 0;
+String lcdPrevious[2] = {"", ""};
+
+// LCD: PCF8574의 P0=RS, P2=EN, P3=백라이트, P4~P7=D4~D7.
+void lcdBus(byte value) {
+  Wire.beginTransmission(0x27);
+  Wire.write(value);
+  Wire.endTransmission();
+}
+void lcdNibble(byte value, bool data) {
+  byte b = (value << 4) | 0x08 | (data ? 1 : 0);
+  lcdBus(b); lcdBus(b | 0x04); delayMicroseconds(1); lcdBus(b);
+  delayMicroseconds(100);
+}
+void lcdWrite(byte value, bool data) {
+  lcdNibble(value >> 4, data);
+  lcdNibble(value & 15, data);
+}
+void lcdCmd(byte value) { lcdWrite(value, false); delay(2); }
+void lcdBegin() {
+  delay(50);
+  lcdNibble(3, false); delay(5);
+  lcdNibble(3, false); delay(5);
+  lcdNibble(3, false); delay(1);
+  lcdNibble(2, false);
+  lcdCmd(0x28); lcdCmd(0x0C); lcdCmd(0x06); lcdCmd(0x01);
+}
+void lcdLine(byte row, const String &text) {
+  if (lcdPrevious[row] == text) return; // 변화 없으면 I2C 전송 생략
+  lcdPrevious[row] = text;
+  lcdCmd(0x80 | (row ? 0x40 : 0));
+  for (byte i = 0; i < 16; i++) lcdWrite(i < text.length() ? text[i] : ' ', true);
+}
+void showLCD() {
+  lcdLine(0, tempOK ? "T:" + String(temperature, 1) + "C S:" + String(setTemp)
+                     : "SensorErr S:" + String(setTemp));
+  lcdLine(1, motorTestOn ? "MOTOR TEST" : (acOn ? "AC:ON" : "AC:OFF"));
+}
+
+// 온도는 0.1°C 단위로 정수화. 부동소수점 오차로 23.7→236이 되는 일을 막기 위해 반올림.
+// 온도 자릿수가 101개→1001개가 되어도 설정온도가 16~35°C이므로 3바이트에 수용 가능.
+uint32_t statusValue() {
+  int temp10 = tempOK ? constrain((int)round(temperature * 10.0f), -300, 700) : 0;
+  return (quake ? 1UL : 0UL) 
+       + (uint32_t)solar * 2UL
+       + (uint32_t)(temp10 + 300) * 202UL
+       + (uint32_t)(setTemp + 30) * 202UL * 1001UL;
+}
+void sendStatus() {
+  if (!bleReady) return;
+  uint32_t value = statusValue();
+  byte data[3] = {(byte)(value >> 16), (byte)(value >> 8), (byte)value};
+  characteristic.writeValue(data, 3);
+}
+
+// 전등과 에어컨은 설정값대로 출력만 제어 (원본처럼 온도에 따른 자동 ON/OFF는 없음).
+void setAC(bool on) { acOn = on; digitalWrite(8, on ? HIGH : LOW); showLCD(); }
+void setLight(bool on) { lightOn = on; digitalWrite(3, on ? HIGH : LOW); }
+void setFan(bool on) { fanOn = on; } // 실제 모터 가속·감속은 fanTask에서 수행
+
+// 밸브 서보는 명령 후 700ms가 지나면 detach해서 전력·떨림을 줄임.
+void setValve(bool open) {
+  if (!valveAttached) { valveServo.attach(7); valveAttached = true; }
+  valveServo.write(open ? 0 : 90);
+  valveOpen = open;
+  valveMoved = millis();
+}
+void requestValve(bool open) {
+  if (open && quake) return;  // 지진 중 밸브 열기 금지
+  if (open != valveOpen) setValve(open);
+}
+void valveTask() {
+  if (valveAttached && millis() - valveMoved >= 700) {
+    valveServo.detach();
+    valveAttached = false;
+  }
+}
+
+// 조도 4개를 비교해 태양광을 향하도록 20~160도 범위에서 서보 이동.
+void trackerTask() {
+  unsigned long now = millis();
+  if (now - lastTrack < 30) return;
+  lastTrack = now;
+  
+  int a[4];
+  for (byte i = 0; i < 4; i++) {
+    // 해결 2: ADC 간섭 방지를 위해 값을 저장하지 않고 한 번 읽어서 버림 (더미 읽기)
+    analogRead(LDR[i]); 
+    delayMicroseconds(10); // 센서가 안정화될 아주 짧은 틈을 줌
+    
+    long sum = 0;
+    for (byte n = 0; n < 5; n++) sum += analogRead(LDR[i]);
+    a[i] = sum / 5;
+  }
+  
+  // 기존 회로는 밝을수록 ADC가 작아져 100 - 밝기 평균 사용.
+  solar = constrain(map((a[0]+a[1]+a[2]+a[3])/4, 0, 1023, 100, 0), 0, 100);
+  if (now - valveMoved < VALVE_PAUSE) return;
+
+  int dv = (a[0]+a[1])/2 - (a[2]+a[3])/2;
+  int dh = (a[0]+a[2])/2 - (a[1]+a[3])/2;
+  
+  // 해결 1: 상하(dv) 허용 오차를 30에서 좌우와 동일한 15로 낮춤
+  if (abs(dv) > 15) { 
+    int step = constrain((abs(dv)-15)/15 + 1, 1, 6); 
+    int next = constrain(angleV + (dv > 0 ? -step : step), 20, 160);
+    if (next != angleV) { angleV = next; servoV.write(angleV); }
+  }
+  
+  if (abs(dh) > 15) {
+    int step = constrain((abs(dh)-15)/15 + 1, 1, 6);
+    int next = constrain(angleH + (dh > 0 ? step : -step), 20, 160);
+    if (next != angleH) { angleH = next; servoH.write(angleH); }
+  }
+}
+
+// 모터는 20ms마다 점진적으로 PWM을 변경 (원본 255 기준 가속 3초 / 감속 1.5초).
+// m 명령으로 점검하는 동안에는 3초간 PWM=60을 우선 출력하되 다른 기능은 계속 실행.
+void fanTask() {
+  unsigned long now = millis();
+  if (now - lastFan < 20) return;
+  unsigned long dt = now - lastFan;
+  lastFan = now;
+  float target = fanOn ? FAN_PWM : 0;
+  float step = 255.0f * dt / (fanLevel < target ? 3000.0f : 1500.0f);
+  if (fanLevel < target) fanLevel = min(target, fanLevel + step);
+  else if (fanLevel > target) fanLevel = max(target, fanLevel - step);
+  if (motorTestOn && now - testStarted >= 3000) {
+    motorTestOn = false;
+    showLCD(); // 점검이 끝난 시점에만 LCD 갱신
+  }
+  analogWrite(5, motorTestOn ? FAN_PWM : (int)(fanLevel + 0.5f));
+}
+
+// MPU6050 50Hz 검사: 1초 안에 5회 큰 변화면 지진 판정, 5초간 조용하면 해제.
+// 단발성 큰 스파이크(8000 초과)는 3회 연속일 때만 인정.
+void quakeTask() {
+  unsigned long now = millis();
+  if (now - lastQuake < 20) return;
+  lastQuake = now;
+  if (quake && now - lastHit >= 5000) {
+    quake = false;
+    hits = 0;
+    sendStatus(); // 해제 후에도 밸브는 닫힌 채 유지
+  }
+
+  int16_t a[3];
+  mpu.getAcceleration(&a[0], &a[1], &a[2]);
+  if ((a[0]==0 && a[1]==0 && a[2]==0) ||
+      (a[0]==-1 && a[1]==-1 && a[2]==-1)) return;
+  if (!haveAcceleration || now - valveMoved < VALVE_PAUSE) {
+    for (byte i = 0; i < 3; i++) previousAccel[i] = a[i];
+    haveAcceleration = true;
+    return;
+  }
+
+  int delta = 0;
+  for (byte i = 0; i < 3; i++) delta = max(delta, abs((int)a[i] - previousAccel[i]));
+  if (delta > 8000 && ++spikes < 3) return;
+  spikes = 0;
+  for (byte i = 0; i < 3; i++) previousAccel[i] = a[i];
+  if (delta <= 1000) return;
+
+  if (hits == 0 || now - firstHit > 1000) { hits = 0; firstHit = now; }
+  hits++;
+  lastHit = now;
+  if (!quake && hits >= 5) {
+    quake = true;
+    setValve(false); // 경보 즉시 잠금, 1.2초간 서보 간섭 무시
+    sendStatus();
+  }
+}
+
+// BLE WriteBytes의 첫 1바이트만 사용; Read·Notify 상태는 이전 앱 형식 그대로.
+void onBleWrite(BLEDevice central, BLECharacteristic ch) {
+  if (ch.valueLength() == 0) return;
+  byte command = ch.value()[0] & 0x0F;
+  setLight(command & 1);
+  setAC(command & 2);
+  setFan(command & 4);
+  requestValve(command & 8);
+  sendStatus(); // 앱이 쓴 명령값을 상태값으로 복구
+}
+void onBleConnect(BLEDevice central) { sendStatus(); }
+void onBleSubscribe(BLEDevice central, BLECharacteristic ch) { sendStatus(); }
+void onBleDisconnect(BLEDevice central) { BLE.advertise(); }
+void setupBLE() {
+  if (!BLE.begin()) return; // BLE 없이도 지역 자동제어는 동작
+  BLE.setLocalName("SmartHome");
+  BLE.setDeviceName("SmartHome");
+  BLE.setAdvertisedService(service);
+  service.addCharacteristic(characteristic);
+  BLE.addService(service);
+  bleReady = true;
+  sendStatus();
+  BLE.setEventHandler(BLEConnected, onBleConnect);
+  BLE.setEventHandler(BLEDisconnected, onBleDisconnect);
+  characteristic.setEventHandler(BLEWritten, onBleWrite);
+  characteristic.setEventHandler(BLESubscribed, onBleSubscribe);
+  BLE.advertise();
+}
+
+// 테스트용 단일 문자 명령. 대소문자 지원, 입력 후 상태 즉시 전송.
+void serialTask() {
+  while (Serial.available()) {
+    char c = Serial.read();
+    switch (c) {
+      case '1': setFan(true); break;
+      case '0': setFan(false); break;
+      case 'a': case 'A': setAC(true); break;
+      case 'x': case 'X': setAC(false); break;
+      case 'o': case 'O': requestValve(true); break;
+      case 'c': case 'C': requestValve(false); break;
+      case 'l': case 'L': setLight(true); break;
+      case 'k': case 'K': setLight(false); break;
+      case '+': setTemp = min(setTemp + 1, TEMP_MAX); break;
+      case '-': setTemp = max(setTemp - 1, TEMP_MIN); break;
+      case 'm': case 'M': motorTestOn = true; testStarted = millis(); break;
+      default: continue; // 개행 등은 무시
+    }
+    showLCD();
+    sendStatus();
+  }
+}
+
+void setup() {
+  Serial.begin(9600);
+  pinMode(3, OUTPUT); pinMode(5, OUTPUT); pinMode(6, OUTPUT); pinMode(8, OUTPUT);
+  digitalWrite(3, LOW); digitalWrite(8, LOW);
+  analogWrite(5, 0); analogWrite(6, 0); // 모터의 반대 방향 입력은 항상 0
+  setupBLE();
+
+  Wire.begin();
+  lcdBegin();
+  mpu.initialize();
+  mpu.setFullScaleAccelRange(0); // ±2g
+  mpu.setDLPFMode(4);
+  thermometer.begin();
+  thermometer.setWaitForConversion(false); // 비차단 온도 측정
+  thermometer.requestTemperatures();
+
+  servoH.attach(9); servoH.write(angleH); delay(400);
+  servoV.attach(10); servoV.write(angleV); delay(600);
+  setValve(true); // 원본 동작: 부팅 시 밸브 열림 (지진 감지 시 자동 닫힘)
+  delay(VALVE_PAUSE); // 밸브 서보 움직임이 지진으로 오인되지 않도록 대기
+  showLCD();
+  lastFan = millis();
+  lastRead = millis() - 1000; // 첫 번째 센서 측정을 즉시 실행
+}
+
+void loop() {
+  if (bleReady) BLE.poll();
+  quakeTask();
+  valveTask();
+  trackerTask();
+  serialTask();
+  fanTask();
+
+  if (millis() - lastRead >= 1000) {
+    lastRead = millis();
+    float t = thermometer.getTempCByIndex(0);
+    thermometer.requestTemperatures();
+    tempOK = (t != DEVICE_DISCONNECTED_C);
+    if (tempOK) temperature = t;
+    showLCD();
+    sendStatus();
+  }
+}

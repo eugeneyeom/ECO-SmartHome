@@ -1,0 +1,586 @@
+// 스마트 냉방 - 선풍기(L9110) / 에어컨 분리 제어 + BLE(앱인벤터) - 아두이노 우노 R4 WiFi
+/*
+# 기능
+
+* 선풍기와 에어컨 모두 앱 명령 비트로 ON/OFF (서로 독립)
+  - 선풍기 : 3번째 비트 → ON이면 FAN_ON_PWM까지 천천히 가속(소프트 스타트), OFF면 천천히 감속 후 정지
+  - 에어컨 : 2번째 비트 → AC_PIN(D8) 출력
+* TEST_MODE : 앱으로 보내는 현재온도를 30도로 고정
+* I2C LCD 표시, BLE 특성 1개로 주고받기
+
+---
+
+# 상태값 인코딩 (보드 → 앱, 3바이트 리틀엔디언, 1초마다 Notify)
+
+value = 지진(0) + 태양광(70)*2 + (현재온도+30)*2*101 + (설정온도+30)*2*101*101
+테스트 값(30도/26도): 1154772 → [212, 158, 17]
+
+# 앱 → 보드 명령 (WriteBytes 정수 1개, 하위 4비트 사용)
+
+  비트(1부터) :  4번째     3번째    2번째    1번째
+  마스크      :  0x08      0x04     0x02     0x01
+  의미        :  가스밸브   선풍기    에어컨    -
+
+  에어컨 = (cmd >> 1) & 1,  선풍기 = (cmd >> 2) & 1   → 1이면 ON, 0이면 OFF
+  예) 0 = 둘 다 OFF, 2 = 에어컨만, 4 = 선풍기만, 6 = 둘 다 ON
+
+---
+
+# BLE 정보
+
+장치 이름   : SmartHome
+서비스 UUID : 19B10000-E8F2-537E-4F6C-D104768A1214
+특성 UUID   : 19B10001-E8F2-537E-4F6C-D104768A1214  (Read·Write·Notify, 주고받기 모두)
+
+---
+
+# 라이브러리: OneWire(2.3.8+), DallasTemperature, ArduinoBLE
+
+# 배선
+
+DS18B20 : VCC-5V, GND-GND, DATA-D2 (DATA-VCC 사이 4.7kΩ 풀업)
+I2C LCD : VCC-5V, GND-GND, SDA-A4, SCL-A5  (주소 0x27)
+L9110   : A-IA-D5, A-IB-D6, VCC-모터전원+, GND-모터전원- & 아두이노 GND (공통 접지 필수)
+          (A/B 병렬이면 B-1A도 D5, B-2A도 D6)
+에어컨  : AC_PIN D8 (LED/릴레이)
+
+---
+
+# 시리얼 명령 (9600bps, 앱 없이 테스트용)
+
+1 : 선풍기 ON,  0 : 선풍기 OFF,  f : 선풍기 토글
+p : 에어컨 ON/OFF 토글
++ / - : 설정온도
+m : 모터 점검 (3초간 FAN_ON_PWM으로 바로 출력)
+*/
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Wire.h>
+#include <ArduinoBLE.h>
+
+// =========================
+// 테스트 설정
+// =========================
+const bool  TEST_MODE      = false;   // true: 앱으로 보내는 현재온도를 TEST_TEMP로 고정
+const float TEST_TEMP      = 30.0;
+const int   QUAKE          = 0;      // 지진 여부 고정
+const int   SOLAR          = 70;     // 태양광 고정
+const bool  AC_ON_AT_BOOT  = false;  // 처음 켤 때 에어컨 상태
+const bool  FAN_ON_AT_BOOT = false;  // 처음 켤 때 선풍기 상태
+
+// =========================
+// 앱 명령 디코딩 설정
+// =========================
+const int     AC_BIT_POS    = 1;     // 에어컨 = 2번째 비트 (0부터 셈, 마스크 0x02)
+const int     FAN_BIT_POS   = 2;     // 선풍기 = 3번째 비트 (0부터 셈, 마스크 0x04)
+const int     VALVE_BIT_POS = 3;     // 가스밸브 = 4번째 비트 (참고용)
+const uint8_t CMD_MASK      = 0x0F;  // 하위 4비트만 사용
+
+// =========================
+// 핀 설정
+// =========================
+#define ONE_WIRE_BUS 2
+const int A_IA = 5;      // L9110 A-IA
+const int A_IB = 6;      // L9110 A-IB
+#define AC_PIN 8         // 에어컨 출력 (LED/릴레이)
+
+// =========================
+// DS18B20
+// =========================
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+// =========================
+// BLE (특성 1개로 주고받기)
+// =========================
+BLEService smartService("19B10000-E8F2-537E-4F6C-D104768A1214");
+
+// 앱이 쓰면 → 명령 / 보드가 쓰면 → 상태값 Notify
+// written()은 앱이 쓴 경우에만 true라서 서로 헷갈리지 않음
+BLECharacteristic bleChar("19B10001-E8F2-537E-4F6C-D104768A1214",
+                          BLERead | BLEWrite | BLEWriteWithoutResponse | BLENotify, 20, false);
+
+bool bleOK = false;
+
+// 함수 미리 선언
+void printLCD();
+void printSerial();
+void onConnect(BLEDevice central);
+void onDisconnect(BLEDevice central);
+void onCharWritten(BLEDevice central, BLECharacteristic ch);
+void onCharSubscribed(BLEDevice central, BLECharacteristic ch);
+void onCharUnsubscribed(BLEDevice central, BLECharacteristic ch);
+
+// =========================
+// 선풍기
+// =========================
+// 선풍기 ON일 때 출력 (0~255) - fan_only 테스트에서 맞춘 값
+// 높일수록 바람은 세지만 L9110 발열이 커짐
+const int FAN_ON_PWM = 60;
+
+// 소프트 스타트: 0 → 최대(FAN_ON_PWM)까지 일정한 속도로 서서히 증가
+const unsigned long RAMP_UP_MS    = 3000;  // 0 → 255 까지 걸리는 시간 (ms)
+const unsigned long RAMP_DOWN_MS  = 1500;  // 255 → 0 까지 걸리는 시간 (ms)
+const unsigned long RAMP_INTERVAL = 20;    // 출력 갱신 간격 (ms) → 3초면 약 150단계
+const int  START_PWM = 0;                  // 시작 PWM (0 = 완전 0부터 증가)
+                                           // 모터가 한참 웅웅거리기만 하면 60~100으로 올리기
+
+bool  fanOn         = FAN_ON_AT_BOOT;   // 선풍기 ON/OFF
+float fanPwmF       = 0;                // 램프 계산용 (소수점까지)
+int   fanPwmNow     = 0;                // 실제 출력 PWM
+int   fanPwmTarget  = 0;                // 목표 PWM
+unsigned long lastRamp = 0;
+unsigned long lastPwmPrint = 0;         // 가속/감속 중 PWM 출력용
+
+// =========================
+// 에어컨 / 온도
+// =========================
+bool  acPower  = AC_ON_AT_BOOT;
+int   setTemp  = 26;
+const int SET_MIN = 16;
+const int SET_MAX = 35;
+
+bool  sensorOK   = false;
+float measured   = 0;    // 센서 실측값
+
+unsigned long lastRead = 0;
+const unsigned long READ_INTERVAL = 1000;
+
+// =========================
+// LCD (PCF8574 직접 제어)
+// =========================
+const byte LCD_ADDR = 0x27;
+#define LCD_MAP 0   // lcd_map_test: MAP A면 0, MAP B면 1
+
+struct LcdMap {
+  byte rs, rw, en, bl, d4, d5, d6, d7;
+  bool blActiveLow;
+};
+const LcdMap MAPS[] = {
+  {0, 1, 2, 3, 4, 5, 6, 7, false},   // A
+  {6, 5, 4, 7, 0, 1, 2, 3, true},    // B
+};
+const LcdMap& LM = MAPS[LCD_MAP];
+
+void expanderWrite(byte data) {
+  Wire.beginTransmission(LCD_ADDR);
+  Wire.write(data);
+  Wire.endTransmission();
+}
+
+byte buildByte(byte nibble, bool rs, bool en) {
+  byte out = 0;
+  if (nibble & 0x1) out |= (1 << LM.d4);
+  if (nibble & 0x2) out |= (1 << LM.d5);
+  if (nibble & 0x4) out |= (1 << LM.d6);
+  if (nibble & 0x8) out |= (1 << LM.d7);
+  if (rs)           out |= (1 << LM.rs);
+  if (en)           out |= (1 << LM.en);
+  if (!LM.blActiveLow) out |= (1 << LM.bl);
+  return out;
+}
+
+void write4(byte nibble, bool rs) {
+  expanderWrite(buildByte(nibble, rs, false));
+  expanderWrite(buildByte(nibble, rs, true));
+  delayMicroseconds(1);
+  expanderWrite(buildByte(nibble, rs, false));
+  delayMicroseconds(100);
+}
+
+void lcdSend(byte value, bool rs) {
+  write4(value >> 4, rs);
+  write4(value & 0x0F, rs);
+}
+
+void lcdCommand(byte c) { lcdSend(c, false); delay(2); }
+void lcdData(byte d)    { lcdSend(d, true); }
+
+void lcdInit() {
+  expanderWrite(buildByte(0, false, false));
+  delay(500);
+  write4(0x3, false); delay(5);
+  write4(0x3, false); delay(5);
+  write4(0x3, false); delay(1);
+  write4(0x2, false); delay(1);
+  lcdCommand(0x28);
+  lcdCommand(0x0C);
+  lcdCommand(0x06);
+  lcdCommand(0x01);
+  delay(5);
+}
+
+void lcdPrintLine(byte row, const String& s) {
+  lcdCommand(0x80 | (row ? 0x40 : 0x00));
+  for (unsigned int i = 0; i < 16; i++) {
+    lcdData(i < s.length() ? s[i] : ' ');
+  }
+}
+
+// =========================
+// 선풍기 제어
+// =========================
+void fanWrite(int pwm) {
+  analogWrite(A_IA, pwm);
+  analogWrite(A_IB, 0);
+}
+
+// 선풍기 ON/OFF (에어컨과 무관) → 목표만 바꾸고 실제 출력은 updateFanRamp()가 천천히 따라감
+void setFan(bool on) {
+  fanOn = on;
+  fanPwmTarget = fanOn ? FAN_ON_PWM : 0;
+  Serial.print("선풍기 ");
+  Serial.println(fanOn ? "ON - 가속 시작" : "OFF - 감속 시작");
+}
+
+// loop에서 계속 호출: PWM을 목표까지 천천히 이동
+void updateFanRamp() {
+  unsigned long now = millis();
+
+  if (fanPwmNow == fanPwmTarget) {   // 목표 도달 → 대기
+    lastRamp = now;
+    return;
+  }
+
+  unsigned long dt = now - lastRamp;
+  if (dt < RAMP_INTERVAL) return;
+  lastRamp = now;
+
+  if (fanPwmF < fanPwmTarget) {
+    // 올라갈 때: 흐른 시간만큼 일정하게 증가 (중간에 잠깐 멈춰도 속도 일정)
+    if (fanPwmF < START_PWM) fanPwmF = START_PWM;
+    fanPwmF += 255.0 * dt / RAMP_UP_MS;
+    if (fanPwmF > fanPwmTarget) fanPwmF = fanPwmTarget;
+  } else {
+    // 내려갈 때
+    fanPwmF -= 255.0 * dt / RAMP_DOWN_MS;
+    if (fanPwmF < fanPwmTarget) fanPwmF = fanPwmTarget;
+  }
+
+  int pwm = (int)(fanPwmF + 0.5);
+  if (pwm != fanPwmNow) {
+    fanPwmNow = pwm;
+    fanWrite(fanPwmNow);
+  }
+}
+
+// 가속/감속 중에는 0.2초마다 현재 PWM 출력
+void printFanRamp() {
+  if (fanPwmNow != fanPwmTarget && millis() - lastPwmPrint >= 200) {
+    lastPwmPrint = millis();
+    Serial.print("PWM: ");
+    Serial.print(fanPwmNow);
+    Serial.print(" / ");
+    Serial.println(fanPwmTarget);
+  }
+}
+
+// 모터 점검: 3초간 FAN_ON_PWM으로 바로 출력 (배선/전원 확인용, 발열 때문에 255는 안 씀)
+void motorTest() {
+  Serial.print("[모터 점검] 3초간 PWM ");
+  Serial.print(FAN_ON_PWM);
+  Serial.println(" 출력 - 안 돌면 배선/전원 문제");
+  lcdPrintLine(1, "MOTOR TEST");
+  fanWrite(FAN_ON_PWM);
+  unsigned long t0 = millis();
+  while (millis() - t0 < 3000) BLE.poll();
+  fanWrite(fanPwmNow);   // 원래 출력으로 복귀
+  Serial.println("[모터 점검] 끝");
+  printLCD();
+}
+
+// =========================
+// 에어컨 제어 (선풍기와 무관)
+// =========================
+void setAC(bool on) {
+  acPower = on;
+  digitalWrite(AC_PIN, acPower ? HIGH : LOW);
+  Serial.print("에어컨 ");
+  Serial.println(acPower ? "ON" : "OFF");
+  printLCD();
+}
+
+// =========================
+// BLE 상태값
+// =========================
+uint32_t encodeStatus() {
+  int cur;
+  if (TEST_MODE)      cur = (int)round(TEST_TEMP);
+  else if (sensorOK)  cur = (int)(measured*10);
+  else                cur = 0;
+  //cur = constrain(cur, -30, 70);
+
+  return (uint32_t)QUAKE
+       + (uint32_t)SOLAR * 2UL
+       + (uint32_t)(cur + 300) * 2UL * 101UL
+       + (uint32_t)(setTemp + 30) * 2UL * 101UL * 101UL*10UL;
+}
+
+void sendStatus() {
+  if (!bleOK) return;
+  uint32_t v = encodeStatus();
+  uint8_t buf[3];
+  buf[0] = (v >> 16) & 0xFF;   // 큰 자리 먼저 (빅엔디안)
+  buf[1] = (v >> 8)  & 0xFF;
+  buf[2] =  v        & 0xFF;
+  bleChar.writeValue(buf, 3);
+}
+
+void changeSetTemp(int t) {
+  setTemp = constrain(t, SET_MIN, SET_MAX);
+  printLCD();
+  printSerial();
+  sendStatus();
+}
+
+// =========================
+// LCD 출력
+//   1줄: T:23.5°C S:26     (실측 온도 / 설정 온도)
+//   2줄: AC:ON / AC:OFF   (선풍기 상태는 표시 안 함)
+// =========================
+void printLCD() {
+  String line1;
+  if (sensorOK) {
+    line1 = "T:" + String(measured, 1) + String((char)223) + "C S:" + String(setTemp);
+  } else {
+    line1 = "SensorErr S:" + String(setTemp);
+  }
+
+  String line2 = acPower ? "AC:ON" : "AC:OFF";
+
+  lcdPrintLine(0, line1);
+  lcdPrintLine(1, line2);
+}
+
+// =========================
+// 시리얼 출력
+// =========================
+void printSerial() {
+  Serial.print("실측 온도: ");
+  if (sensorOK) { Serial.print(measured); Serial.println(" C"); }
+  else          Serial.println("센서 연결 오류!");
+
+
+  Serial.print("설정 온도: ");
+  Serial.print(setTemp);
+  Serial.println(" C");
+
+  Serial.print("선풍기: ");
+  Serial.print(fanOn ? "ON" : "OFF");
+  Serial.print("  PWM 목표 ");
+  Serial.print(fanPwmTarget);
+  Serial.print(" / 현재 ");
+  Serial.println(fanPwmNow);
+
+  Serial.print("에어컨: ");
+  Serial.println(acPower ? "ON" : "OFF");
+
+  Serial.print("BLE 전송값: ");
+  Serial.print(encodeStatus());
+  Serial.println(BLE.connected() ? "  (앱 연결됨)" : "  (앱 미연결)");
+  Serial.println("----------------------");
+}
+
+// =========================
+// 시리얼 명령
+// =========================
+void handleSerial() {
+  while (Serial.available()) {
+    char c = Serial.read();
+
+    if (c == 'f' || c == 'F') {          // 선풍기 토글
+      setFan(!fanOn);
+    }
+    else if (c == '1') setFan(true);     // 선풍기 ON
+    else if (c == '0') setFan(false);    // 선풍기 OFF
+    else if (c == 'p' || c == 'P') {     // 에어컨 토글
+      setAC(!acPower);
+      sendStatus();
+    }
+    else if (c == '+') changeSetTemp(setTemp + 1);
+    else if (c == '-') changeSetTemp(setTemp - 1);
+    else if (c == 'm' || c == 'M') motorTest();
+    else if (c != '\n' && c != '\r' && c != ' ') {
+      Serial.println("명령: 1/0/f=선풍기, p=에어컨, +/-=설정온도, m=모터점검");
+    }
+  }
+}
+
+// =========================
+// BLE
+// =========================
+void setupBLE() {
+  if (!BLE.begin()) {
+    Serial.println("BLE 시작 실패! (냉방 제어는 계속 동작)");
+    return;
+  }
+  BLE.setLocalName("SmartHome");
+  BLE.setDeviceName("SmartHome");
+  BLE.setAdvertisedService(smartService);
+  smartService.addCharacteristic(bleChar);
+  BLE.addService(smartService);
+
+  bleOK = true;
+  sendStatus();
+
+  BLE.setEventHandler(BLEConnected, onConnect);
+  BLE.setEventHandler(BLEDisconnected, onDisconnect);
+
+  // 진단용: 앱이 이 특성을 구독/쓰기 하는 순간 바로 출력
+  bleChar.setEventHandler(BLESubscribed,   onCharSubscribed);
+  bleChar.setEventHandler(BLEUnsubscribed, onCharUnsubscribed);
+  bleChar.setEventHandler(BLEWritten,      onCharWritten);
+
+  BLE.advertise();
+  Serial.println("BLE 광고 시작: SmartHome");
+}
+
+void onConnect(BLEDevice central) {
+  Serial.print("[BLE] 앱 연결됨: ");
+  Serial.println(central.address());
+}
+
+void onDisconnect(BLEDevice central) {
+  Serial.println("[BLE] 앱 연결 끊김");
+}
+
+// 앱의 RegisterForBytes가 이 보드에 도착하면 찍힘 → 앱이 "이 보드"랑 통신 중이라는 증거
+void onCharSubscribed(BLEDevice central, BLECharacteristic ch) {
+  Serial.println("[BLE] 앱이 알림 구독함 (RegisterForBytes 도착)");
+}
+
+void onCharUnsubscribed(BLEDevice central, BLECharacteristic ch) {
+  Serial.println("[BLE] 앱이 알림 구독 해제");
+}
+
+// 앱의 WriteBytes가 이 보드에 도착하면 바로 찍힘 (처리는 handleBLE에서)
+void onCharWritten(BLEDevice central, BLECharacteristic ch) {
+  Serial.print("[BLE 이벤트] 쓰기 도착, 길이 ");
+  Serial.println(ch.valueLength());
+}
+
+// 앱이 보낸 정수 복원 (WriteBytes/Shorts/Integers/Strings 대응)
+int32_t parseValue(const uint8_t* b, int len) {
+  bool allDigits = true;
+  for (int i = 0; i < len; i++) {
+    if (b[i] < '0' || b[i] > '9') { allDigits = false; break; }
+  }
+  if (allDigits) {
+    int32_t v = 0;
+    for (int i = 0; i < len; i++) v = v * 10 + (b[i] - '0');
+    return v;
+  }
+  if (len >= 4) {
+    return (int32_t)((uint32_t)b[0] | ((uint32_t)b[1] << 8)
+                   | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24));
+  }
+  if (len >= 2) return (int16_t)(b[0] | (b[1] << 8));
+  return b[0];
+}
+
+void handleBLE() {
+  if (!bleOK) return;
+  BLE.poll();
+
+  if (bleChar.written()) {
+    int len = bleChar.valueLength();
+    const uint8_t* b = bleChar.value();
+
+    Serial.print("[BLE 수신] ");
+    Serial.print(len);
+    Serial.print("바이트 [");
+    for (int i = 0; i < len; i++) {
+      Serial.print(b[i]);
+      if (i < len - 1) Serial.print(", ");
+    }
+    Serial.print("]");
+
+    if (len > 0) {
+      int32_t value = parseValue(b, len);
+      uint8_t cmd   = (uint32_t)value & CMD_MASK;
+      bool acOn     = (cmd >> AC_BIT_POS) & 1;    // 2번째 비트
+      bool fanCmd   = (cmd >> FAN_BIT_POS) & 1;   // 3번째 비트
+
+      Serial.print("  정수: ");
+      Serial.print(value);
+      Serial.print("  하위4비트: ");
+      for (int i = 3; i >= 0; i--) Serial.print((cmd >> i) & 1);
+      Serial.print("  -> 에어컨 ");
+      Serial.print(acOn ? "ON" : "OFF");
+      Serial.print(" / 선풍기 ");
+      Serial.print(fanCmd ? "ON" : "OFF");
+      Serial.print(" / 가스밸브 비트 ");
+      Serial.println((cmd >> VALVE_BIT_POS) & 1);
+
+      if (acOn   != acPower) setAC(acOn);     // 바뀐 것만 적용
+      if (fanCmd != fanOn)   setFan(fanCmd);
+    } else {
+      Serial.println();
+    }
+    sendStatus();   // 앱이 쓴 값 대신 상태값으로 다시 채워두기
+  }
+}
+
+// =========================
+// setup
+// =========================
+void setup() {
+  Serial.begin(9600);
+  while (!Serial && millis() < 3000);
+  Serial.println("[1] 시작");
+
+  pinMode(A_IA, OUTPUT);
+  pinMode(A_IB, OUTPUT);
+  pinMode(AC_PIN, OUTPUT);
+  fanWrite(0);
+  digitalWrite(AC_PIN, acPower ? HIGH : LOW);
+
+  sensors.begin();
+  sensors.setWaitForConversion(false);
+  sensors.requestTemperatures();
+  Serial.println("[2] 온도센서 준비");
+
+  setupBLE();
+  Serial.println("[3] BLE 준비");
+  delay(300);
+
+  Wire.begin();
+  lcdInit();
+  Serial.println("[4] LCD 초기화 완료");
+
+  lcdPrintLine(0, "Smart Cooling");
+  lcdPrintLine(1, "System Start");
+  Serial.println("명령: 1/0/f=선풍기, p=에어컨, +/-=설정온도, m=모터점검");
+  if (fanOn) fanPwmTarget = FAN_ON_PWM;   // FAN_ON_AT_BOOT = true일 때
+
+  delay(2000);
+  lastRead = millis() - READ_INTERVAL;
+}
+
+// =========================
+// loop
+// =========================
+void loop() {
+  handleBLE();
+  handleSerial();
+  updateFanRamp();
+  printFanRamp();
+
+  if (millis() - lastRead >= READ_INTERVAL) {
+    lastRead = millis();
+
+    float t = sensors.getTempCByIndex(0);
+    sensors.requestTemperatures();
+
+    if (t == DEVICE_DISCONNECTED_C) {
+      sensorOK = false;
+    } else {
+      sensorOK = true;
+      measured = t;
+    }
+    printLCD();
+    printSerial();
+    sendStatus();
+  }
+}

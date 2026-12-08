@@ -1,0 +1,35 @@
+빗물 감지 센서
+[SMG-A] 아두이노 빗물 감지 센서 모듈 [SZH-SSBH-022] 구입
+
+코드
+#include <Servo.h>
+
+#define RAIN_DO_PIN  3
+#define SERVO_PIN    9
+
+#define DOOR_OPEN   90
+#define DOOR_CLOSE   0
+
+Servo doorServo;
+bool isDoorOpen = false;
+
+void setup() {
+  pinMode(RAIN_DO_PIN, INPUT_PULLUP);
+  doorServo.attach(SERVO_PIN);
+  doorServo.write(DOOR_CLOSE);
+}
+
+void loop() {
+  delay(1000);
+
+  int digitalVal = digitalRead(RAIN_DO_PIN);
+
+  if (digitalVal == LOW && !isDoorOpen) {
+    doorServo.write(DOOR_OPEN);
+    isDoorOpen = true;
+
+  } else if (digitalVal == HIGH && isDoorOpen) {
+    doorServo.write(DOOR_CLOSE);
+    isDoorOpen = false;
+  }
+}

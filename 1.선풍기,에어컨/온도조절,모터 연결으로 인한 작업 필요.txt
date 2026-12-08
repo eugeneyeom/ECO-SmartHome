@@ -1,0 +1,292 @@
+0온도조절//모터 연결으로 인한 작업 필요
+/*
+# 기능
+
+* DS18B20 온도센서로 실내 온도 측정
+* 온도에 따라 상태 자동 판단
+* QAPASS LCD에 현재 온도 및 상태 출력
+* 이후 선풍기 PWM / 릴레이 제어 확장 가능
+
+---
+
+# 사용 부품
+
+* Arduino UNO
+* DS18B20 온도센서
+* QAPASS I2C LCD (16x2)
+
+---
+
+# 라이브러리 설치
+
+아두이노 IDE → 라이브러리 관리자에서 아래 설치
+
+1. OneWire
+2. DallasTemperature
+3. LiquidCrystal_I2C
+
+---
+
+# 배선
+
+## DS18B20
+
+| DS18B20 | Arduino |
+| ------- | ------- |
+| VCC     | 5V      |
+| GND     | GND     |
+| DATA    | D2      |
+
+
+## QAPASS LCD (I2C)
+
+| LCD | Arduino |
+| --- | ------- |
+| VCC | 5V      |
+| GND | GND     |
+| SDA | A4      |
+| SCL | A5      |
+*/
+
+
+#include <OneWire.h>
+#include <DallasTemperature.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+
+// =========================
+// 핀 설정
+// =========================
+#define ONE_WIRE_BUS 2
+
+// 이후 확장용
+
+// =========================
+// DS18B20 설정
+// =========================
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+// =========================
+// LCD 주소
+// 대부분 0x27 사용
+// 안되면 0x3F 시도
+// =========================
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// =========================
+// 상태 정의
+// =========================
+enum ClimateState {
+  COOL,
+  FAN_LOW,
+  FAN_HIGH,
+  AC_MAX
+};
+
+ClimateState currentState;
+
+// =========================
+// 온도 읽기
+// =========================
+float readTemperature() {
+
+  sensors.requestTemperatures();
+
+  float tempC = sensors.getTempCByIndex(0);
+
+  return tempC;
+}
+
+// =========================
+// 상태 결정
+// =========================
+ClimateState decideState(float tempC) {
+
+  if (tempC < 24.0) {
+    return COOL;
+  }
+
+  else if (tempC < 26.0) {
+    return FAN_LOW;
+  }
+
+  else if (tempC < 28.0) {
+    return FAN_HIGH;
+  }
+
+  else {
+    return AC_MAX;
+  }
+}
+
+// =========================
+// 상태 문자열
+// =========================
+String getStateText(ClimateState state) {
+
+  switch(state) {
+
+    case COOL:
+      return "COOL";
+
+    case FAN_LOW:
+      return "FAN LOW";
+
+    case FAN_HIGH:
+      return "FAN HIGH";
+
+    case AC_MAX:
+      return "AC MAX";
+  }
+
+  return "UNKNOWN";
+}
+
+// =========================
+// 출력 제어
+// 아직 실제 제어는 안함
+// 구조만 구성
+// =========================
+void controlDevices(ClimateState state) {
+
+  switch(state) {
+
+    case COOL:
+
+      // 선풍기 OFF
+      analogWrite(FAN_PIN, 0);
+
+      // 에어컨 OFF
+      digitalWrite(AC_PIN, LOW);
+
+      break;
+
+
+    case FAN_LOW:
+
+      // 약풍
+      analogWrite(FAN_PIN, 100);
+
+      // 에어컨 OFF
+      digitalWrite(AC_PIN, LOW);
+
+      break;
+
+
+    case FAN_HIGH:
+
+      // 강풍
+      analogWrite(FAN_PIN, 180);
+
+      // 에어컨 OFF
+      digitalWrite(AC_PIN, LOW);
+
+      break;
+
+
+    case AC_MAX:
+
+      // 최대 풍속
+      analogWrite(FAN_PIN, 255);
+
+      // 에어컨 ON
+      digitalWrite(AC_PIN, HIGH);
+
+      break;
+  }
+}
+
+// =========================
+// LCD 출력
+// =========================
+void printLCD(float tempC, ClimateState state) {
+
+  lcd.clear();
+
+  // 첫 줄
+  lcd.setCursor(0, 0);
+  lcd.print("Temp: ");
+  lcd.print(tempC, 1);
+  lcd.print((char)223);
+  lcd.print("C");
+
+  // 둘째 줄
+  lcd.setCursor(0, 1);
+  lcd.print(getStateText(state));
+}
+
+// =========================
+// 시리얼 출력
+// =========================
+void printSerial(float tempC, ClimateState state) {
+
+  Serial.print("현재 온도: ");
+  Serial.print(tempC);
+  Serial.println(" C");
+
+  Serial.print("현재 상태: ");
+  Serial.println(getStateText(state));
+
+  Serial.println("----------------------");
+}
+
+// =========================
+// setup
+// =========================
+void setup() {
+
+  Serial.begin(9600);
+
+  sensors.begin();
+
+  lcd.init();
+  lcd.backlight();
+
+  pinMode(FAN_PIN, OUTPUT);
+  pinMode(AC_PIN, OUTPUT);
+
+  lcd.setCursor(0, 0);
+  lcd.print("Smart Cooling");
+
+  lcd.setCursor(0, 1);
+  lcd.print("System Start");
+
+  delay(2000);
+}
+
+// =========================
+// loop
+// =========================
+void loop() {
+
+  // 1. 온도 읽기
+  float tempC = readTemperature();
+
+  // 센서 오류 처리
+  if (tempC == DEVICE_DISCONNECTED_C) {
+
+    Serial.println("센서 연결 오류!");
+
+    lcd.clear();
+    lcd.setCursor(0, 0);
+    lcd.print("Sensor Error");
+
+    delay(1000);
+    return;
+  }
+
+  // 2. 상태 결정
+  currentState = decideState(tempC);
+
+  // 3. 장치 제어
+  controlDevices(currentState);
+
+  // 4. LCD 출력
+  printLCD(tempC, currentState);
+
+  // 5. 시리얼 출력
+  printSerial(tempC, currentState);
+
+  delay(1000);
+}

@@ -1,0 +1,56 @@
+#include <Servo.h>
+
+#define RAIN_AO_PIN  A0
+#define SERVO_PIN    9
+
+#define DOOR_OPEN   90
+#define DOOR_CLOSE   0
+
+// ★ 시리얼 모니터를 보고 원하는 예민도로 숫자를 수정하세요.
+// 마르면 1023에 가깝고, 물이 묻을수록 숫자가 작아집니다.
+const int RAIN_THRESHOLD = 800; 
+
+int openTriggerCount = 0;
+int closeTriggerCount = 0;
+const int TIME_THRESHOLD = 3; // 3초 연속 유지
+
+Servo doorServo;
+bool isDoorOpen = false;
+
+void setup() {
+  // ★ 핵심: 모듈이 없으므로 아두이노 내부의 풀업 저항을 켭니다.
+  // 이렇게 해야 값이 혼자서 튀지 않고 안정적으로 나옵니다.
+  pinMode(RAIN_AO_PIN, INPUT_PULLUP); 
+  
+  doorServo.attach(SERVO_PIN);
+  doorServo.write(DOOR_CLOSE);
+  Serial.begin(9600);
+}
+
+void loop() {
+  delay(1000);
+
+  // A0 핀에서 아날로그 수치를 읽어옵니다.
+  int val = analogRead(RAIN_AO_PIN);
+  Serial.print("현재 빗물 수치: ");
+  Serial.println(val);
+
+  if (val < RAIN_THRESHOLD) {
+    openTriggerCount++;
+    closeTriggerCount = 0;
+  } else {
+    closeTriggerCount++;
+    openTriggerCount = 0;
+  }
+
+  if (openTriggerCount >= TIME_THRESHOLD && !isDoorOpen) {
+    doorServo.write(DOOR_OPEN);
+    isDoorOpen = true;
+    openTriggerCount = 0;
+  } 
+  else if (closeTriggerCount >= TIME_THRESHOLD && isDoorOpen) {
+    doorServo.write(DOOR_CLOSE);
+    isDoorOpen = false;
+    closeTriggerCount = 0;
+  }
+}
